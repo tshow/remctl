@@ -27,11 +27,13 @@ remctl show Family -v
 remctl show Work --via-eventkit
 remctl search "milk"
 remctl search "milk" --completed
+remctl search "milk" --limit 500 --json
 remctl today --via-eventkit --json
 remctl info 23880
 remctl info 847 --images
 remctl show Work --images --verbose
 remctl subtasks 23880
+remctl resolve 'reminder:12345678-1234-1234-1234-1234567890ab' --json
 remctl sections
 remctl tags
 remctl stats
@@ -103,7 +105,7 @@ remctl template-apply "Packing Template" --private --json
 remctl template-delete "Packing Template" --private --force
 ```
 
-`search` matches reminder titles and notes. By default it searches active reminders; add `--completed` to include completed reminders.
+`search` matches reminder titles and notes. By default it searches active reminders; add `--completed` to include completed reminders. `--limit` accepts 1-1000 results and lets gateways fetch a bounded superset before applying their own stable sort and limit.
 
 ## CLI Syntax Rules
 
@@ -436,6 +438,32 @@ JSON output preserves machine-readable fields:
 `dueDate` is the actual Reminders due date. When Reminders stores a separate display/alert date, such as a normal alarm 15 minutes before the due date or an all-day display date, JSON also includes `displayDate`; agents should not treat `displayDate` as the due date. For ordinary rescheduling with `edit -d`, RemCTL carries forward a single absolute alarm when that alarm matches the old due/display time, so Reminders.app's visible time moves with the due date instead of staying stale. `edit -d clear` removes a single matching absolute alarm/display time while preserving unrelated custom alarms.
 
 Normal read-command JSON includes numeric `id` values. `--via-eventkit` is the exception: it returns `source: "eventkit"`, `fidelity: "limited"`, and per-item `eventKitId` values instead of numeric IDs. Those identifiers are not accepted by RemCTL numeric-ID commands.
+
+`export --active-only --json` returns every incomplete reminder, including
+subtasks whose parent is already completed. Use `--list-id` to bound that read
+to one list. This is the parity-safe active-state export for gateways and
+snapshots; ordinary `show` intentionally presents top-level reminders only.
+
+`export --completed-since ISO --json` returns only completed reminders whose
+completion timestamp is at or after the ISO 8601 cutoff. It includes subtasks,
+can be combined with `--list` or `--list-id`, and is mutually exclusive with
+`--active-only`. Use it for weekly reviews instead of scanning completed
+history and filtering afterward.
+
+### Portable identity resolution
+
+`resolve` maps a raw reminder UUID, `reminder:<uuid>` canonical ID,
+`x-apple-reminder://` URL, ReminderKit deep link, or current-Mac numeric ID to a
+content-free identity record. JSON includes `canonicalId`, `objectUUID`,
+`legacyEventKitId`, `deepLink`, and the current Mac's `localId`, plus list IDs
+and completion/subtask state. It never returns the reminder title or notes.
+
+```bash
+remctl resolve 'x-apple-reminderkit://REMCDReminder/12345678-1234-1234-1234-1234567890ab' --json
+```
+
+Use `canonicalId` for persisted references and resolve it immediately before a
+numeric-ID command. Treat `localId` as a current-store cache only.
 
 ## Inline Images
 

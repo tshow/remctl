@@ -345,6 +345,9 @@ def serialize_reminder(
         reminder["allDay"] = bool(_row_get(row, "ZALLDAY"))
     if row["ZCREATIONDATE"]:
         reminder["createdDate"] = ts(row["ZCREATIONDATE"]).isoformat()
+    modified_date = _row_get(row, "ZLASTMODIFIEDDATE")
+    if modified_date:
+        reminder["modifiedDate"] = ts(modified_date).isoformat()
     if row["ZCOMPLETIONDATE"]:
         reminder["completionDate"] = ts(row["ZCOMPLETIONDATE"]).isoformat()
     if row["ZPARENTREMINDER"]:

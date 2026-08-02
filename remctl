@@ -1908,6 +1908,12 @@ def display_due_expr(db, table_alias="r"):
         return f"{table_alias}.ZDISPLAYDATEDATE"
     return "NULL"
 
+def modified_date_expr(db, table_alias="r"):
+    for column in ("ZLASTMODIFIEDDATE", "ZMODIFICATIONDATE", "ZMODIFIEDDATE"):
+        if reminder_has_column(db, column):
+            return f"{table_alias}.{column}"
+    return "NULL"
+
 def due_expr(table_alias="r"):
     return f"{table_alias}.ZDUEDATE"
 
@@ -1931,6 +1937,7 @@ def rem_cols(db):
     {due_date_delta_alerts_expr(db)} AS ZDUEDATEDELTAALERTSDATA,
     {due_expr()} AS ZDUEDATE, {display_due_expr(db)} AS ZDISPLAYDATEDATE,
     r.ZALLDAY, r.ZCOMPLETIONDATE, r.ZCREATIONDATE,
+    {modified_date_expr(db)} AS ZLASTMODIFIEDDATE,
     r.ZPARENTREMINDER, r.ZLIST, r.ZICSURL, r.ZCKIDENTIFIER, l.ZNAME as list_name,
     {_RECURRENCE_COLS}"""
 
@@ -1966,6 +1973,27 @@ def q_reminders_for_lists(db, list_pks, completed=False, top_level=False, limit=
     ).fetchall()
 
 
+def q_completed_since(db, cutoff, list_pk=None, limit=10000):
+    clauses = [
+        "r.ZMARKEDFORDELETION = 0",
+        "r.ZACCOUNT IS NOT NULL",
+        "r.ZCOMPLETED = 1",
+        "r.ZCOMPLETIONDATE IS NOT NULL",
+        "r.ZCOMPLETIONDATE >= ?",
+        "l.Z_PK IS NOT NULL",
+    ]
+    params = [cutoff]
+    if list_pk is not None:
+        clauses.append("r.ZLIST = ?")
+        params.append(list_pk)
+    return db.execute(
+        f"SELECT {rem_cols(db)} FROM ZREMCDREMINDER r LEFT JOIN ZREMCDBASELIST l "
+        f"ON r.ZLIST = l.Z_PK WHERE {' AND '.join(clauses)} "
+        "ORDER BY r.ZCOMPLETIONDATE DESC LIMIT ?",
+        params + [limit],
+    ).fetchall()
+
+
 def q_reminder(db, pk):
     return db.execute(
         f"SELECT {rem_cols(db)} FROM ZREMCDREMINDER r LEFT JOIN ZREMCDBASELIST l "
@@ -1985,6 +2013,25 @@ def q_reminder_by_identifier(db, identifier):
         f"AND l.Z_PK IS NOT NULL ORDER BY r.Z_PK DESC LIMIT 1",
         (identifier,)
     ).fetchone()
+
+
+REMINDER_IDENTIFIER_PREFIXES = (
+    "x-apple-reminderkit://REMCDReminder/",
+    "x-apple-reminder://",
+    "reminder:",
+)
+
+
+def normalize_portable_reminder_identifier(value):
+    raw = str(value or "").strip()
+    for prefix in REMINDER_IDENTIFIER_PREFIXES:
+        if raw.casefold().startswith(prefix.casefold()):
+            raw = raw[len(prefix):]
+            break
+    try:
+        return str(uuid.UUID(raw)).upper()
+    except (ValueError, AttributeError):
+        return None
 
 
 def q_recent_reminder_by_title(db, title, *, list_pk=None, within_seconds=10):
@@ -2205,6 +2252,28 @@ def q_alarms(db, pk):
         "ORDER BY a.Z_PK",
         (pk,),
     ).fetchall()
+
+def preload_alarms(db, pks):
+    if not pks:
+        return {}
+    placeholders = ", ".join("?" for _ in pks)
+    rows = db.execute(
+        "SELECT a.ZREMINDER AS reminder_id, a.Z_PK AS alarm_id, a.ZTRIGGER AS trigger_id, "
+        "t.Z_ENT AS trigger_entity, t.ZTIMEINTERVAL AS time_interval, "
+        "t.ZDATECOMPONENTSDATA AS date_components, t.ZTITLE AS location_title, "
+        "t.ZLATITUDE AS latitude, t.ZLONGITUDE AS longitude, t.ZRADIUS AS radius, "
+        "t.ZADDRESS AS address, t.ZPROXIMITY AS proximity "
+        "FROM ZREMCDOBJECT a "
+        "LEFT JOIN ZREMCDOBJECT t ON a.ZTRIGGER = t.Z_PK "
+        f"WHERE a.ZREMINDER IN ({placeholders}) AND a.Z_ENT = 15 AND a.ZMARKEDFORDELETION = 0 "
+        "AND (t.Z_PK IS NULL OR t.ZMARKEDFORDELETION = 0) "
+        "ORDER BY a.ZREMINDER, a.Z_PK",
+        list(pks),
+    ).fetchall()
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["reminder_id"], []).append(row)
+    return grouped
 
 def q_rich_links(db, pk):
     return db.execute(
@@ -2469,7 +2538,7 @@ def hydrate_reminder_detail(db, payload, reminder_id):
         payload["alarms"] = alarms
     return payload
 
-def q_search(db, query, completed=False):
+def q_search(db, query, completed=False, limit=100):
     # Escape LIKE metacharacters so `%` and `_` in the query match literally;
     # previously `search "%"` dumped every reminder in the store.
     safe = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -2481,8 +2550,8 @@ def q_search(db, query, completed=False):
     pat = f"%{safe}%"
     return db.execute(
         f"SELECT {rem_cols(db)} FROM ZREMCDREMINDER r LEFT JOIN ZREMCDBASELIST l "
-        f"ON r.ZLIST = l.Z_PK WHERE {' AND '.join(c)} ORDER BY r.Z_PK DESC LIMIT 100",
-        (pat, pat)
+        f"ON r.ZLIST = l.Z_PK WHERE {' AND '.join(c)} ORDER BY r.Z_PK DESC LIMIT ?",
+        (pat, pat, max(1, min(int(limit), 1000)))
     ).fetchall()
 
 def q_due_today(db, include_overdue=True):
@@ -2937,6 +3006,12 @@ def to_dict(r, db=None, section=None, _sc=None, _ht=None, _att=None):
         assignment = assignment_to_dict(q_assignment(db, r["Z_PK"]))
         if assignment:
             payload["assignment"] = assignment
+        try:
+            alarms = alarm_rows_to_json(q_alarms(db, r["Z_PK"]))
+        except (sqlite3.Error, AttributeError):
+            alarms = []
+        if alarms:
+            payload["alarms"] = alarms
         if not payload.get("earlyReminders"):
             alerts = due_date_delta_alert_rows_to_json(q_due_date_delta_alerts(db, _row_get(r, "ZCKIDENTIFIER")))
             if alerts:
@@ -2957,11 +3032,18 @@ def reminders_to_dicts(items, db=None, memberships=None):
         attachment_rows_to_json=attachment_rows_to_json if db is not None else None,
     )
     if db is not None:
+        try:
+            alarms_by_pk = preload_alarms(db, [item["Z_PK"] for item in items if _item_has(item, "Z_PK")])
+        except (sqlite3.Error, AttributeError):
+            alarms_by_pk = {}
         for item, payload in zip(items, payloads):
             if _item_has(item, "Z_PK"):
                 assignment = assignment_to_dict(q_assignment(db, item["Z_PK"]))
                 if assignment:
                     payload["assignment"] = assignment
+                alarms = alarm_rows_to_json(alarms_by_pk.get(item["Z_PK"], []))
+                if alarms:
+                    payload["alarms"] = alarms
                 if not payload.get("earlyReminders"):
                     alerts = due_date_delta_alert_rows_to_json(q_due_date_delta_alerts(db, _row_get(item, "ZCKIDENTIFIER")))
                     if alerts:
@@ -6177,6 +6259,18 @@ def parse_completion_date(value):
         return None
 
 
+def parse_iso_cutoff(value):
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def fail_invalid_completion_date(value, *, json_mode=False):
     payload = {
         "status": "error",
@@ -8928,7 +9022,7 @@ def cmd_search(a):
         cmd_search_eventkit(a)
         return
     db = open_db()
-    items = q_search(db, a.query, completed=a.completed)
+    items = q_search(db, a.query, completed=a.completed, limit=getattr(a, "limit", 100))
     pks = [i["Z_PK"] for i in items]
     sc, ht = preload_extras(db, pks)
     att = preload_attachments(db, pks)
@@ -9067,6 +9161,80 @@ def cmd_subtasks(a):
         for s in subs:
             print(fmt(s, db, indent="  ", _sc=sc, _ht=ht, _img=img, _ind=ind))
         print(f"\n{len(subs)} subtask{'s' if len(subs) != 1 else ''}")
+
+
+def cmd_resolve(a):
+    """Resolve a portable reminder UUID or deep link to this Mac's numeric ID."""
+    db = open_db()
+    requested = str(a.identifier).strip()
+    if requested.isdigit():
+        row = q_reminder(db, int(requested))
+        input_kind = "localId"
+    else:
+        identifier = normalize_portable_reminder_identifier(requested)
+        if identifier is None:
+            payload = {
+                "status": "error",
+                "code": "invalid_identifier",
+                "message": "Expected a numeric ID, reminder:<uuid>, ReminderKit deep link, or raw UUID.",
+            }
+            if a.json:
+                print(json.dumps(payload))
+            else:
+                print(f"Error: {payload['message']}", file=sys.stderr)
+            sys.exit(1)
+        row = q_reminder_by_identifier(db, identifier)
+        input_kind = "portableId"
+
+    if not row or not row["ZCKIDENTIFIER"]:
+        payload = {
+            "status": "error",
+            "code": "reminder_not_found",
+            "message": "No reminder on this Mac matches that identifier.",
+        }
+        if a.json:
+            print(json.dumps(payload))
+        else:
+            print(f"Error: {payload['message']}", file=sys.stderr)
+        sys.exit(1)
+
+    object_uuid = normalize_portable_reminder_identifier(row["ZCKIDENTIFIER"])
+    if object_uuid is None:
+        payload = {
+            "status": "error",
+            "code": "missing_portable_identifier",
+            "message": "The reminder has no valid portable UUID.",
+        }
+        if a.json:
+            print(json.dumps(payload))
+        else:
+            print(f"Error: {payload['message']}", file=sys.stderr)
+        sys.exit(1)
+
+    list_object_uuid = q_list_ckid(db, row["ZLIST"]) if row["ZLIST"] else None
+    payload = {
+        "status": "resolved",
+        "inputKind": input_kind,
+        "id": row["Z_PK"],
+        "localId": row["Z_PK"],
+        "canonicalId": f"reminder:{object_uuid.casefold()}",
+        "objectUUID": object_uuid,
+        "legacyEventKitId": object_uuid,
+        "deepLink": f"x-apple-reminderkit://REMCDReminder/{object_uuid}",
+        "completed": bool(row["ZCOMPLETED"]),
+        "isSubtask": bool(row["ZPARENTREMINDER"]),
+        "list": {
+            "localId": row["ZLIST"],
+            "objectUUID": list_object_uuid,
+        },
+    }
+    if a.json:
+        print(json.dumps(payload, indent=2))
+        return
+    print(f"Canonical ID: {payload['canonicalId']}")
+    print(f"Local ID: {payload['localId']}")
+    print(f"Object UUID: {payload['objectUUID']}")
+    print(f"Deep link: {payload['deepLink']}")
 
 def cmd_info(a):
     db = open_db()
@@ -9885,12 +10053,38 @@ def cmd_export(a):
     db = open_db()
     list_name = getattr(a, "list", None)
     list_id = getattr(a, "list_id", None)
+    active_only = bool(getattr(a, "active_only", False))
+    completed_since = getattr(a, "completed_since", None)
+    completed_cutoff = None
+    if completed_since:
+        completed_cutoff = parse_iso_cutoff(completed_since)
+        if completed_cutoff is None:
+            payload = {
+                "status": "error",
+                "code": "invalid_completed_since",
+                "message": "--completed-since must be an ISO 8601 date or timestamp",
+            }
+            print(json.dumps(payload) if getattr(a, "json", False) else f"Error: {payload['message']}", file=sys.stderr)
+            sys.exit(2)
+    list_ref = None
     if list_name or list_id is not None:
         list_ref = resolve_required_list_target_or_die(db, name=list_name, list_id=list_id)
         pk = list_ref["id"]
-        items = q_reminders(db, list_pk=pk, completed=True, top_level=False, limit=10000)
+        if completed_cutoff is not None:
+            items = q_completed_since(db, to_ts(completed_cutoff), list_pk=pk, limit=10000)
+        else:
+            items = q_reminders(
+                db,
+                list_pk=pk,
+                completed=not active_only,
+                top_level=False,
+                limit=10000,
+            )
     else:
-        items = q_reminders(db, completed=True, top_level=False, limit=10000)
+        if completed_cutoff is not None:
+            items = q_completed_since(db, to_ts(completed_cutoff), limit=10000)
+        else:
+            items = q_reminders(db, completed=not active_only, top_level=False, limit=10000)
 
     export_format = a.export_format if hasattr(a, 'export_format') and a.export_format else "json"
 
@@ -11952,7 +12146,8 @@ def build_parser():
     c.add_argument("id", type=int); c.add_argument("--force", action="store_true"); js(c)
 
     c = sub.add_parser("search", help="Search reminders")
-    c.add_argument("query"); c.add_argument("--completed", action="store_true"); vb(c); js(c)
+    c.add_argument("query"); c.add_argument("--completed", action="store_true")
+    c.add_argument("--limit", type=int, default=100, help="Maximum results (1-1000)"); vb(c); js(c)
     eventkit_read(c)
     display_format(c)
     img(c)
@@ -11968,6 +12163,9 @@ def build_parser():
 
     c = sub.add_parser("subtasks", help="Show subtasks of a reminder")
     c.add_argument("id", type=int); vb(c); js(c); img(c)
+
+    c = sub.add_parser("resolve", help="Resolve a portable reminder UUID or deep link")
+    c.add_argument("identifier", help="Numeric ID, reminder:<uuid>, ReminderKit deep link, or raw UUID"); js(c)
 
     c = sub.add_parser("info", help="Full detail view"); c.add_argument("id", type=int); js(c); img(c)
 
@@ -12243,6 +12441,9 @@ def build_parser():
     c = sub.add_parser("export", help="Export reminders")
     c.add_argument("-l", "--list", help="Export only this list")
     c.add_argument("--list-id", type=int, help="Export only this list by stable numeric ID")
+    export_scope = c.add_mutually_exclusive_group()
+    export_scope.add_argument("--active-only", action="store_true", help="Export only incomplete reminders, including subtasks")
+    export_scope.add_argument("--completed-since", help="Export completed reminders at or after an ISO 8601 date or timestamp")
     c.add_argument("--format", dest="export_format", choices=["json", "csv"], default="json", help="Export format")
     js(c)
 
@@ -12432,6 +12633,7 @@ def main():
         "urgent": cmd_urgent,
         "tags": cmd_tags,
         "subtasks": cmd_subtasks,
+        "resolve": cmd_resolve,
         "info": cmd_info,
         "sections": cmd_sections,
         "sharees": cmd_sharees,

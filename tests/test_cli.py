@@ -6799,6 +6799,96 @@ class CliTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_normalize_portable_reminder_identifier_accepts_supported_forms(self):
+        identifier = "12345678-1234-1234-1234-1234567890ab"
+        expected = identifier.upper()
+        for value in (
+            identifier,
+            f"reminder:{identifier}",
+            f"x-apple-reminder://{identifier}",
+            f"x-apple-reminderkit://REMCDReminder/{identifier}",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self.remctl.normalize_portable_reminder_identifier(value),
+                    expected,
+                )
+        self.assertIsNone(self.remctl.normalize_portable_reminder_identifier("not-an-id"))
+
+    def test_cmd_resolve_returns_content_free_portable_identity(self):
+        identifier = "12345678-1234-1234-1234-1234567890AB"
+        row = {
+            "Z_PK": 42,
+            "ZCKIDENTIFIER": identifier,
+            "ZCOMPLETED": 0,
+            "ZPARENTREMINDER": 7,
+            "ZLIST": 3,
+        }
+        with (
+            mock.patch.object(self.remctl, "open_db", return_value=object()),
+            mock.patch.object(self.remctl, "q_reminder_by_identifier", return_value=row) as lookup,
+            mock.patch.object(self.remctl, "q_list_ckid", return_value="LIST-UUID"),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.remctl.cmd_resolve(
+                SimpleNamespace(identifier=f"reminder:{identifier.lower()}", json=True)
+            )
+
+        lookup.assert_called_once_with(mock.ANY, identifier)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["canonicalId"], f"reminder:{identifier.lower()}")
+        self.assertEqual(payload["localId"], 42)
+        self.assertEqual(payload["legacyEventKitId"], identifier)
+        self.assertEqual(payload["list"], {"localId": 3, "objectUUID": "LIST-UUID"})
+        self.assertTrue(payload["isSubtask"])
+        self.assertNotIn("title", payload)
+
+    def test_cmd_export_active_only_includes_subtasks_without_completed_history(self):
+        db = object()
+        rows = [{"Z_PK": 1}]
+        args = SimpleNamespace(
+            list=None,
+            list_id=None,
+            active_only=True,
+            export_format="json",
+            json=True,
+        )
+        with (
+            mock.patch.object(self.remctl, "open_db", return_value=db),
+            mock.patch.object(self.remctl, "q_reminders", return_value=rows) as query,
+            mock.patch.object(self.remctl, "reminders_to_dicts", return_value=[]) as serialize,
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.remctl.cmd_export(args)
+
+        query.assert_called_once_with(db, completed=False, top_level=False, limit=10000)
+        serialize.assert_called_once_with(rows, db)
+        self.assertEqual(json.loads(stdout.getvalue()), [])
+
+    def test_cmd_export_completed_since_uses_bounded_completion_query(self):
+        db = object()
+        rows = [{"Z_PK": 7}]
+        args = SimpleNamespace(
+            list=None,
+            list_id=None,
+            active_only=False,
+            completed_since="2026-07-25T12:00:00Z",
+            export_format="json",
+            json=True,
+        )
+        with (
+            mock.patch.object(self.remctl, "open_db", return_value=db),
+            mock.patch.object(self.remctl, "q_completed_since", return_value=rows) as query,
+            mock.patch.object(self.remctl, "reminders_to_dicts", return_value=[]) as serialize,
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.remctl.cmd_export(args)
+
+        expected = self.remctl.to_ts(self.remctl.datetime.fromisoformat("2026-07-25T12:00:00+00:00"))
+        query.assert_called_once_with(db, expected, limit=10000)
+        serialize.assert_called_once_with(rows, db)
+        self.assertEqual(json.loads(stdout.getvalue()), [])
+
     def test_cmd_info_json_includes_private_rich_link_url(self):
         reminder = {
             "Z_PK": 42,

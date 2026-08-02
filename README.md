@@ -70,7 +70,7 @@ The uninstaller checks `~/bin` and `~/.local/bin` by default, or the single targ
 | Task | Commands |
 | --- | --- |
 | See what is due | `today`, `upcoming`, `overdue` |
-| Browse reminders | `lists`, `groups`, `group-info`, `smart-lists`, `templates`, `template-info`, `show`, `search`, `flagged`, `urgent`, `info`, `subtasks`, `sharees` |
+| Browse reminders | `lists`, `groups`, `group-info`, `smart-lists`, `templates`, `template-info`, `show`, `search`, `flagged`, `urgent`, `info`, `subtasks`, `resolve`, `sharees` |
 | Create and edit | `add`, `edit`, `done`, `undone`, `delete`, `flag`, `unflag` |
 | Organize | `list-symbols`, `list-create`, `list-edit`, `list-pin`, `list-unpin`, `list-rename`, `list-delete`, `section-create`, `section-rename`, `section-delete`, `group-create`, `group-edit`, `group-delete`, `smart-list-create`, `smart-list-edit`, `smart-list-delete`, `template-create`, `template-apply`, `template-delete`, `sections`, `tags` |
 | Share data | `export`, `import`, `link`, `open`, `--json`, `--format table` on tabular read commands |
@@ -83,6 +83,7 @@ remctl today
 remctl groups
 remctl show Work --format table
 remctl show --list-id 153 --json
+remctl resolve 'reminder:12345678-1234-1234-1234-1234567890ab' --json
 remctl today --via-eventkit --json
 remctl show Work --via-eventkit
 remctl add "Review PR" -l Work -d "tomorrow 10:00" -p high
@@ -376,11 +377,14 @@ Use JSON when scripting:
 remctl today --json
 remctl show Work --json
 remctl search "query" --completed --json
+remctl search "query" --limit 500 --json
+remctl export --active-only --json
+remctl export --completed-since 2026-07-25T00:00:00Z --json
 remctl info 23880 --json
 remctl doctor --for-agent --json
 ```
 
-`search` matches reminder titles and notes. By default it searches active reminders; pass `--completed` to include completed reminders too.
+`search` matches reminder titles and notes. By default it searches active reminders; pass `--completed` to include completed reminders too. `--limit` accepts 1-1000 results for bounded gateway reads. `export --active-only` returns the complete active roster including subtasks, while `export --completed-since ISO` provides a bounded recent-completions feed without scanning all completed history.
 
 Do not use `--via-eventkit` by default. Use it only when a supported basic read command is blocked by Full Disk Access and the task can tolerate limited EventKit fidelity. In this mode JSON returns a wrapper with `source: "eventkit"`, `fidelity: "limited"`, and `items`; item identifiers are `eventKitId`, not RemCTL numeric `id`. Never pass `eventKitId` to `info`, `edit`, `done`, `delete`, `link`, `open`, `subtasks`, or any other numeric-ID command. If the task needs sections, tags, rich links, urgent state, templates, smart-list internals, or chainable IDs, fix Full Disk Access instead.
 
