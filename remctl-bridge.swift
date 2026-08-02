@@ -401,6 +401,13 @@ func applyFields(_ reminder: EKReminder, _ cmd: Command, store: EKEventStore) {
 // MARK: - Main
 
 func requestAccess(_ store: EKEventStore) {
+    // launchd agents can stall waiting for a request callback even when TCC has
+    // already granted full access. Avoid the asynchronous request entirely in
+    // that state; this also makes repeated authorization checks cheaper.
+    if EKEventStore.authorizationStatus(for: .reminder) == .fullAccess {
+        return
+    }
+
     let sem = DispatchSemaphore(value: 0)
     var granted = false
     var accessError: Error?
